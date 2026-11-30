@@ -1,8 +1,9 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { apiClient as axiosInstance, API_BASE_URL } from '../services/api';
-import { toast } from 'react-toastify';
+import { useToast } from '../components/ui/Toaster.jsx';
 
 export const useAgentSession = () => {
+    const toast = useToast();
     const [sessionId, setSessionId] = useState(null);
     const [messages, setMessages] = useState([]);
     const [steps, setSteps] = useState([]);
@@ -25,6 +26,8 @@ export const useAgentSession = () => {
         }
     }, []);
 
+    useEffect(() => () => _closeStream(), [_closeStream]);
+
     const _handleStream = useCallback((url) => {
         return new Promise((resolve, reject) => {
             _closeStream();
@@ -42,12 +45,12 @@ export const useAgentSession = () => {
                 try {
                     const stepData = JSON.parse(e.data);
                     setSteps(prev => [...prev, { ...stepData, id: Date.now() }]);
-                } catch (err) {
+                } catch {
                     setSteps(prev => [...prev, { type: 'info', message: e.data, id: Date.now() }]);
                 }
             });
 
-            es.addEventListener('node_complete', (e) => {
+            es.addEventListener('node_complete', () => {
                 // Internal graph node completed
             });
 
@@ -115,12 +118,9 @@ export const useAgentSession = () => {
 
             // Use EventSource for refinement stream (same approach as generate)
             const token = _getToken();
-            
-            // First, send the message via POST
-            await axiosInstance.post(`/api/v1/agent/sessions/${sessionId}/message`, { content });
 
-            // The POST response is itself an SSE stream proxied by the Node backend
-            // But since we can't use EventSource with POST, we use fetch with ReadableStream
+            // POST response is itself an SSE stream proxied by the Node backend;
+            // use fetch with ReadableStream (EventSource only supports GET).
             const res = await fetch(`${API_BASE_URL}/api/v1/agent/sessions/${sessionId}/message`, {
                 method: 'POST',
                 headers: {
@@ -142,7 +142,7 @@ export const useAgentSession = () => {
                 const { value, done } = await reader.read();
                 if (done) break;
                 
-                buffer += decoder.decode(value, { stream: true });
+                buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
                 
                 // Parse SSE format: "event: <type>\ndata: <json>\n\n"
                 const events = buffer.split('\n\n');
@@ -153,16 +153,17 @@ export const useAgentSession = () => {
                     
                     const lines = eventBlock.split('\n');
                     let eventType = '';
-                    let eventData = '';
+                    const dataLines = [];
                     
                     for (const line of lines) {
                         if (line.startsWith('event:')) {
                             eventType = line.slice(6).trim();
                         } else if (line.startsWith('data:')) {
-                            eventData = line.slice(5).trim();
+                            dataLines.push(line.slice(5).trim());
                         }
                     }
                     
+                    const eventData = dataLines.join('\n');
                     if (!eventData) continue;
                     
                     try {
@@ -179,7 +180,7 @@ export const useAgentSession = () => {
                             toast.error(`Agent error: ${eventData}`);
                             isComplete = true;
                         }
-                    } catch (e) {
+                    } catch {
                         // Partial JSON parse, skip
                     }
                 }
@@ -237,6 +238,7 @@ export const useAgentSession = () => {
         isGenerating,
         startSession,
         sendMessage,
+        fetchSessionState,
         saveDraft,
         resetSession,
     };

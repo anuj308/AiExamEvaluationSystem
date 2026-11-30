@@ -36,6 +36,8 @@ const agentSessionSchema = new mongoose.Schema(
     },
     config: {
       title: String,
+      description: String,
+      duration: Number,
       totalQuestions: Number,
       mcqCount: Number,
       difficulty: String,
@@ -46,6 +48,18 @@ const agentSessionSchema = new mongoose.Schema(
       selectedMaterials: [String],
     },
     messages: [messageSchema],
+    draft: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: [],
+    },
+    usedDocIds: {
+      type: [String],
+      default: [],
+    },
+    usedChunkIds: {
+      type: [String],
+      default: [],
+    },
     status: {
       type: String,
       enum: ["active", "completed", "error"],

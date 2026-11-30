@@ -27,10 +27,12 @@ class AgentState(TypedDict):
     config: dict
     
     context_chunks: list[str]
+    used_doc_ids: list[str]
     used_chunk_ids: list[str]
     
     questions: list[dict]
-    
+    candidate_questions: Optional[list[dict]]
+
     validation_errors: list[str]
     retry_count: int
     

@@ -180,6 +180,8 @@ const normalizeExam = e => {
 		status: rawStatus,
 		derivedStatus,
 		searchId: e?.searchId ?? e?.search_id ?? '',
+		startTime: e?.startTime ?? null,
+		endTime: e?.endTime ?? null,
 		startAt: formatDate(e?.startTime || e?.startAt),
 		endAt: formatDate(e?.endTime || e?.endAt),
 		startMs: startMs ?? null,
@@ -188,9 +190,17 @@ const normalizeExam = e => {
 		enrolled: typeof enrolled === 'number' ? enrolled : 0,
 		submissions: typeof submissions === 'number' ? submissions : 0,
 		questions: Array.isArray(e?.questions) ? e.questions.map(q => String(q?._id ?? q)) : [],
+		questionCount: e?.questionCount ?? (Array.isArray(e?.questions) ? e.questions.length : 0),
+		evaluatedCount: e?.evaluatedCount ?? 0,
+		publishedCount: e?.publishedCount ?? 0,
+		createdAt: e?.createdAt ?? null,
 		totalMarks: e?.totalMarks ?? 0,
 		publishedAt: formatDate(e?.publishedAt),
 		autoPublishResults: !!e?.autoPublishResults,
+		aiPolicy: e?.aiPolicy ?? null,
+		classroomId: e?.classroomId ? String(e.classroomId?._id ?? e.classroomId) : '',
+		sourceMaterials: Array.isArray(e?.sourceMaterials) ? e.sourceMaterials.map(String) : [],
+		generatedBy: e?.generatedBy ?? 'manual',
 	};
 };
 
@@ -234,6 +244,8 @@ export const normalizeIssue = i => ({
 	assignedTo: i?.assignedTo?.fullname ?? null,
 	createdAt: i?.createdAt ? new Date(i.createdAt).toLocaleString() : (i?.created_at ?? ''),
 	resolvedAt: i?.resolvedAt ? new Date(i.resolvedAt).toLocaleString() : (i?.resolved_at ?? ''),
+	createdAtIso: i?.createdAt ?? i?.created_at ?? null,
+	resolvedAtIso: i?.resolvedAt ?? i?.resolved_at ?? null,
 	activityLog: Array.isArray(i.activityLog) ? i.activityLog : [],
 	internalNotes: Array.isArray(i.internalNotes) ? i.internalNotes : [],
 	submission: i.submission ? { id: String(i.submission?._id ?? i.submission) } : null,
@@ -258,6 +270,7 @@ const normalizeTeacher = t => {
 		phonenumber: t?.phonenumber ?? t?.phone ?? '',
 		department: t?.department ?? '',
 		address: addressString,
+		addressObj: addr && typeof addr === 'object' ? addr : null,
 		createdAt: t?.createdAt ?? t?.created_at ?? null,
 	};
 };
@@ -560,6 +573,7 @@ export const getTeacherDashboardStats = async () => {
 		},
 		examsToReview,
 		recentSubmissions,
+		analytics: payload?.analytics ?? { scoreDistribution: [], examPerformance: [] },
 		teacher,
 	};
 };
@@ -615,6 +629,15 @@ export const rejectClassroomStudent = async (classroomId, studentId) => {
 export const getMaterialDownloadUrl = async (classroomId, materialId) => {
 	const res = await apiClient.get(`/api/v1/classrooms/${classroomId}/materials/${materialId}/download`);
 	return res?.data?.data?.downloadUrl || res?.data?.data?.url || null;
+};
+
+export const reEmbedClassroomMaterial = async (classroomId, materialId) => {
+	const res = await apiClient.post(
+		`/api/v1/classrooms/${classroomId}/materials/${materialId}/re-embed`,
+		{},
+		{ timeout: 120000 },
+	);
+	return res?.data?.data || res?.data || {};
 };
 
 // Export

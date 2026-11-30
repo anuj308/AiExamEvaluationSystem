@@ -1,4 +1,6 @@
 import Classroom, { generateUniqueJoinCode } from '../models/classroom.model.js';
+import MaterialKnowledge from '../models/materialKnowledge.model.js';
+import { embedAndPersistMaterial } from '../services/knowledge.service.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiError } from '../utils/ApiError.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
@@ -286,6 +288,7 @@ const uploadMaterial = asyncHandler(async (req, res) => {
 		originalName: req.file.originalname,
 		size: req.file.size || 0,
 		publicId: req.file.filename,
+		embeddingStatus: 'processing',
 	};
 
 	classroom.materials.push(newMaterial);
@@ -294,54 +297,44 @@ const uploadMaterial = asyncHandler(async (req, res) => {
 	// Get the newly added material (which now has an _id)
 	const savedMaterial = classroom.materials[classroom.materials.length - 1];
 
-	// Asynchronously trigger the embedding pipeline in the Python service
-	// Generate a signed URL so the Python service can download even with strict delivery
-	const AGENT_SERVICE_URL = process.env.AGENT_SERVICE_URL || 'http://localhost:8001';
-
-	let embedUrl = savedMaterial.fileUrl;
-	try {
-		// If using Cloudinary, generate a signed delivery URL for the raw file
-		if (savedMaterial.fileUrl.includes('cloudinary') && req.file.filename) {
-			embedUrl = cloudinary.url(req.file.filename, {
-				resource_type: 'raw',
-				type: 'upload',
-				sign_url: true,
-				secure: true,
+	// Asynchronously trigger extraction, embedding, and persistent MaterialKnowledge storage
+	embedAndPersistMaterial(classroom._id, savedMaterial)
+		.then(result => {
+			if (result.ok) {
+				console.log(
+					`[Embed] Completed for ${savedMaterial.originalName} (${result.chunkCount} chunks)`,
+				);
+			} else {
+				console.warn(
+					`[Embed Failed] ${savedMaterial.originalName}: ${result.reason}`,
+				);
+			}
+			req.io?.to(`classroom-${classroom._id}`).emit('classroom-materials-updated', {
+				classroomId: classroom._id,
 			});
-		}
-	} catch (signErr) {
-		console.warn('[Embed] Could not generate signed URL, using public URL:', signErr.message);
-	}
-
-	axios
-		.post(`${AGENT_SERVICE_URL}/embed`, {
-			classroom_id: classroom._id.toString(),
-			doc_id: savedMaterial._id.toString(),
-			file_url: embedUrl,
-			original_name: savedMaterial.originalName,
 		})
-		.then(response => {
-			console.log(`[Embed] Triggered successfully for ${savedMaterial.originalName}`);
-			// Update status to processing
-			Classroom.updateOne(
-				{ 'materials._id': savedMaterial._id },
-				{ $set: { 'materials.$.embeddingStatus': 'processing' } },
-			).exec();
-		})
-		.catch(err => {
+		.catch(async err => {
 			console.error(
 				`[Embed Error] Failed to trigger embed for ${savedMaterial.originalName}:`,
 				err.message,
 			);
-			Classroom.updateOne(
+			await Classroom.updateOne(
 				{ 'materials._id': savedMaterial._id },
-				{ $set: { 'materials.$.embeddingStatus': 'failed' } },
-			).exec();
+				{
+					$set: {
+						'materials.$.embeddingStatus': 'failed',
+						'materials.$.chunkCount': 0,
+					},
+				},
+			);
+			req.io?.to(`classroom-${classroom._id}`).emit('classroom-materials-updated', {
+				classroomId: classroom._id,
+			});
 		});
 
 	req.io?.to(`classroom-${classroom._id}`).emit('classroom-materials-updated', {
 		classroomId: classroom._id,
-		material: newMaterial,
+		material: savedMaterial,
 	});
 
 	return ApiResponse.success(res, classroom, 'Material uploaded successfully');
@@ -378,6 +371,25 @@ const deleteMaterial = asyncHandler(async (req, res) => {
 	classroom.materials.pull(materialId);
 	await classroom.save();
 
+	await MaterialKnowledge.deleteOne({
+		classroomId: classroom._id,
+		materialId,
+	});
+
+	// Remove orphaned chunks from ChromaDB (non-blocking if AI service is unavailable)
+	const AGENT_SERVICE_URL = process.env.AGENT_SERVICE_URL || 'http://localhost:8001';
+	axios
+		.delete(`${AGENT_SERVICE_URL}/embed`, {
+			data: {
+				classroom_id: classroom._id.toString(),
+				doc_id: materialId.toString(),
+			},
+			timeout: 15000,
+		})
+		.catch(err => {
+			console.warn('[CLASSROOM] Failed to remove embeddings for material:', err.message);
+		});
+
 	req.io?.to(`classroom-${classroom._id}`).emit('classroom-materials-updated', {
 		classroomId: classroom._id,
 		deletedMaterialId: materialId,
@@ -411,6 +423,18 @@ const deleteClassroom = asyncHandler(async (req, res) => {
 			console.error('[CLASSROOM] Batch Cloudinary delete error:', cloudErr.message);
 		}
 	}
+
+	// Remove persisted knowledge & ChromaDB vector collection
+	await MaterialKnowledge.deleteMany({ classroomId: id });
+	const AGENT_SERVICE_URL = process.env.AGENT_SERVICE_URL || 'http://localhost:8001';
+	axios
+		.delete(`${AGENT_SERVICE_URL}/embed`, {
+			data: { classroom_id: classroom._id.toString() },
+			timeout: 15000,
+		})
+		.catch(err => {
+			console.warn('[CLASSROOM] Failed to delete classroom vector collection:', err.message);
+		});
 
 	await Classroom.findByIdAndDelete(id);
 
@@ -482,30 +506,29 @@ const reEmbedMaterial = asyncHandler(async (req, res) => {
 	const material = classroom.materials.id(materialId);
 	if (!material) throw ApiError.NotFound('Material not found');
 
-	const AGENT_SERVICE_URL = process.env.AGENT_SERVICE_URL || 'http://localhost:8001';
+	await Classroom.updateOne(
+		{ 'materials._id': material._id },
+		{ $set: { 'materials.$.embeddingStatus': 'processing' } },
+	);
 
-	let embedUrl = material.fileUrl;
 	try {
-		if (material.fileUrl.includes('cloudinary') && material.publicId) {
-			embedUrl = cloudinary.url(material.publicId, {
-				resource_type: 'raw',
-				type: 'upload',
-				sign_url: true,
-				secure: true,
-			});
+		const result = await embedAndPersistMaterial(classroom._id, material);
+		if (result.ok) {
+			return ApiResponse.success(
+				res,
+				{ status: 'completed', chunkCount: result.chunkCount },
+				'Material re-embedded successfully',
+			);
 		}
-	} catch (signErr) {
-		console.warn('[ReEmbed] Could not generate signed URL:', signErr.message);
+		throw ApiError.InternalServerError(result.reason || 'Embedding failed');
+	} catch (err) {
+		if (err instanceof ApiError) throw err;
+		await Classroom.updateOne(
+			{ 'materials._id': material._id },
+			{ $set: { 'materials.$.embeddingStatus': 'failed', 'materials.$.chunkCount': 0 } },
+		);
+		throw ApiError.InternalServerError(`Re-embed failed: ${err.message}`);
 	}
-
-	await axios.post(`${AGENT_SERVICE_URL}/embed`, {
-		classroom_id: classroom._id.toString(),
-		doc_id: material._id.toString(),
-		file_url: embedUrl,
-		original_name: material.originalName,
-	});
-
-	return ApiResponse.success(res, null, 'Re-embed triggered successfully');
 });
 
 const getMaterialDownloadUrl = asyncHandler(async (req, res) => {
@@ -526,8 +549,9 @@ const getMaterialDownloadUrl = asyncHandler(async (req, res) => {
 	if (!material) throw ApiError.NotFound('Material not found');
 	if (!material.publicId) throw ApiError.BadRequest('Material is missing publicId, cannot download directly');
 
-	// Create signed URL for downloading
+	// Create signed URL for downloading raw classroom materials
 	const signedUrl = cloudinary.url(material.publicId, {
+		resource_type: 'raw',
 		secure: true,
 		sign_url: true,
 		flags: 'attachment',

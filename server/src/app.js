@@ -9,6 +9,7 @@ import { ApiError } from './utils/ApiError.js';
 import colors from 'colors';
 
 import v1Router from './routes/v1/index.js';
+import internalRouter from './routes/internal.routes.js';
 
 const app = express();
 
@@ -54,7 +55,15 @@ app.get('/', (req, res) => {
 	});
 });
 
-// API Routes (versioned)
+// Attach Socket.IO reference before routes so req.io works in every controller
+app.use((req, _res, next) => {
+	const io = req.app.get('io');
+	if (io) req.io = io;
+	next();
+});
+
+// API Routes (versioned) & internal service-to-service hydration route
+app.use('/api/internal', internalRouter);
 app.use('/api/v1', v1Router);
 
 // 404 handler

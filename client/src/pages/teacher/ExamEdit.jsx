@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import ExamForm from '../../components/forms/ExamForm.jsx';
+import ClassroomMaterialSelector from '../../components/forms/ClassroomMaterialSelector.jsx';
 import QuestionForm from '../../components/questions/QuestionForm.jsx';
 import {
 	safeApiCall,
@@ -88,6 +89,8 @@ const ExamEdit = () => {
 		expectedLength: 20,
 		customInstructions: '',
 	});
+	const [classroomId, setClassroomId] = useState('');
+	const [sourceMaterials, setSourceMaterials] = useState([]);
 
 	const [questions, setQuestions] = useState([]);
 	const [selectedIds, setSelectedIds] = useState(new Set());
@@ -99,6 +102,13 @@ const ExamEdit = () => {
 	const [editQuestion, setEditQuestion] = useState(null);
 
 	const toISO = v => (v ? new Date(v).toISOString() : null);
+	const toLocalDateTimeInput = v => {
+		if (!v) return '';
+		const d = new Date(v);
+		if (Number.isNaN(d.getTime())) return '';
+		const pad = n => String(n).padStart(2, '0');
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+	};
 
 	const loadAll = useCallback(async () => {
 		setLoading(true);
@@ -110,10 +120,8 @@ const ExamEdit = () => {
 				description: exam.description,
 				instructions: exam.instructions,
 				duration: exam.duration,
-				startTime: exam.startTime
-					? new Date(exam.startTime).toISOString().slice(0, 16)
-					: '',
-				endTime: exam.endTime ? new Date(exam.endTime).toISOString().slice(0, 16) : '',
+				startTime: toLocalDateTimeInput(exam.startTime),
+				endTime: toLocalDateTimeInput(exam.endTime),
 				autoPublishResults: exam.autoPublishResults,
 			});
 			setAiPolicy({
@@ -122,11 +130,14 @@ const ExamEdit = () => {
 				expectedLength: exam.aiPolicy?.expectedLength || 20,
 				customInstructions: exam.aiPolicy?.customInstructions || '',
 			});
+			setClassroomId(exam.classroomId || '');
+			setSourceMaterials(Array.isArray(exam.sourceMaterials) ? exam.sourceMaterials : []);
 			setStatus(exam.status);
 			setSelectedIds(new Set((exam.questions || []).map(q => q._id || q)));
 			
-			const bank = await safeApiCall(getTeacherQuestions);
-			setQuestions(Array.isArray(bank?.items) ? bank.items : []);
+			const bank = await safeApiCall(getTeacherQuestions, { limit: 100 });
+			const items = Array.isArray(bank) ? bank : bank?.items || [];
+			setQuestions(Array.isArray(items) ? items : []);
 		} catch (e) {
 			setErrorBanner(e?.message || 'Failed to load exam');
 			toastError('Failed to load exam details');
@@ -208,6 +219,8 @@ const ExamEdit = () => {
 				startTime: toISO(details.startTime),
 				endTime: toISO(details.endTime),
 				autoPublishResults: details.autoPublishResults,
+				classroomId: classroomId || null,
+				sourceMaterials,
 				aiPolicy: {
 					...aiPolicy,
 					expectedLength: Number(aiPolicy.expectedLength),
@@ -235,8 +248,10 @@ const ExamEdit = () => {
 
 	const handleSaveQuestion = async values => {
 		try {
-			const saved = await safeApiCall(updateTeacherQuestion, editQuestion.id, values);
-			setQuestions(prev => prev.map(q => (q.id === saved.id ? saved : q)));
+			const targetId = editQuestion?.id || editQuestion?._id;
+			const saved = await safeApiCall(updateTeacherQuestion, targetId, values);
+			const savedId = saved?.id || saved?._id || targetId;
+			setQuestions(prev => prev.map(q => ((q.id || q._id) === savedId ? saved : q)));
 			success('Question updated');
 			setShowQModal(false);
 			setEditQuestion(null);
@@ -325,6 +340,21 @@ const ExamEdit = () => {
 							onAiPolicyChange={setAiPolicy}
 							isDark={isDark}
 						/>
+						<div className="mt-6 pt-6 border-t border-gray-200 dark:border-gray-800">
+							<ClassroomMaterialSelector
+								classroomId={classroomId}
+								onClassroomChange={newId => {
+									setClassroomId(newId);
+									setSourceMaterials([]);
+								}}
+								selectedMaterials={sourceMaterials}
+								onMaterialsChange={setSourceMaterials}
+								allowUnlinked
+								disabled={saving || isLocked}
+								label="Strict-RAG Course Materials (Optional)"
+								helperText="Course materials used by AI to ground strict evaluation of subjective answers."
+							/>
+						</div>
 					</Section>
 				</div>
 

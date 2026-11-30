@@ -3,6 +3,7 @@ Agent Service — FastAPI Application
 Entry point for the Python microservice that powers AI exam generation and evaluation.
 """
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -13,9 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from config import AGENT_HOST, AGENT_PORT, get_available_providers, CHROMA_PERSIST_DIR
-from llm_factory import get_llm, reset_llm_cache, LLMProviderExhaustedError
+from llm_factory import get_llm, probe_all_providers, reset_llm_cache, LLMProviderExhaustedError
 from rag.embedder import process_and_store_document
-from session.models import CreateSessionRequest, SendMessageRequest
+from session.models import CreateSessionRequest, RestoreSessionRequest, SendMessageRequest
 from session.manager import session_manager
 from routers.evaluate import router as evaluate_router
 
@@ -84,20 +85,40 @@ class HealthResponse(BaseModel):
 _start_time = time.time()
 
 @app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """Health check endpoint with LLM provider status."""
-    providers = get_available_providers()
-    active = None
+async def health_check(probe: bool = False):
+    """Health check endpoint with LLM provider status. Pass ?probe=true for live API probes."""
     error = None
+    active = None
 
-    try:
-        _, provider_name = get_llm()
-        active = provider_name
-    except LLMProviderExhaustedError as e:
-        error = str(e)
+    if probe:
+        probe_results = await asyncio.to_thread(probe_all_providers)
+        healthy_targets = [r["target"] for r in probe_results if r.get("status") == "healthy"]
+        if healthy_targets:
+            active = healthy_targets[0]
+        else:
+            error = "; ".join(f"{r['target']}: {r.get('status')}" for r in probe_results) or "No LLM providers configured."
+    else:
+        try:
+            _, provider_name = get_llm()
+            active = provider_name
+        except LLMProviderExhaustedError as e:
+            error = str(e)
+
+    providers = get_available_providers()
+    all_blocked = bool(providers) and all(
+        (not p["configured"]) or p.get("status") in ("quota_exhausted", "auth_error", "model_unavailable")
+        for p in providers
+    )
+    if all_blocked:
+        active = None
+        status = "degraded"
+        if not error:
+            error = "All configured LLM providers are blocked (quota/auth/model error)."
+    else:
+        status = "healthy" if active else "degraded"
 
     return HealthResponse(
-        status="healthy" if active else "degraded",
+        status=status,
         uptime_seconds=round(time.time() - _start_time, 2),
         providers=providers,
         active_provider=active,
@@ -107,13 +128,23 @@ async def health_check():
 
 @app.post("/providers/reset")
 async def reset_providers():
-    """Force re-evaluation of the LLM fallback chain."""
-    reset_llm_cache()
-    try:
-        _, name = get_llm()
-        return {"status": "ok", "active_provider": name}
-    except LLMProviderExhaustedError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+    """Clear provider cooldowns and probe the live fallback chain."""
+    reset_llm_cache(clear_cooldowns=True)
+    probe_results = await asyncio.to_thread(probe_all_providers)
+    healthy = [r for r in probe_results if r.get("status") == "healthy"]
+    if not healthy:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "No working LLM providers found during live probe.",
+                "results": probe_results,
+            },
+        )
+    return {
+        "status": "ok",
+        "active_provider": healthy[0]["target"],
+        "results": probe_results,
+    }
 
 
 class EmbedRequest(BaseModel):
@@ -136,17 +167,51 @@ async def embed_document(req: EmbedRequest):
 
 class DeleteEmbedRequest(BaseModel):
     classroom_id: str
-    doc_id: str
+    doc_id: Optional[str] = None
 
 @app.delete("/embed")
 async def delete_embedding(req: DeleteEmbedRequest):
-    """Remove a document's embeddings from ChromaDB."""
+    """Remove a document's embeddings (or entire classroom collection) from ChromaDB."""
     from rag.store import store
     try:
-        store.delete_document(req.classroom_id, req.doc_id)
+        if req.doc_id:
+            await asyncio.to_thread(store.delete_document, req.classroom_id, req.doc_id)
+        else:
+            await asyncio.to_thread(store.delete_collection, req.classroom_id)
         return {"status": "success"}
     except Exception as e:
         logger.error(f"Delete embed failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class HydrateRequest(BaseModel):
+    classroom_id: str
+    documents: list[dict] = Field(default_factory=list)
+
+
+@app.post("/hydrate")
+async def hydrate_classroom(req: HydrateRequest):
+    """Restore precomputed chunks and embeddings into ChromaDB from persisted MongoDB records."""
+    import asyncio
+    from rag.store import store
+    try:
+        restored = await asyncio.to_thread(
+            store.hydrate_from_precomputed, req.classroom_id, req.documents
+        )
+        return {"status": "success", "restored_chunks": restored}
+    except Exception as e:
+        logger.error(f"Hydrate failed for classroom {req.classroom_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/embed/stats/{classroom_id}")
+async def embedding_stats(classroom_id: str):
+    """Inspect ChromaDB chunk counts and indexed doc_ids for a classroom."""
+    from rag.store import store
+    try:
+        return await asyncio.to_thread(store.get_collection_stats, classroom_id)
+    except Exception as e:
+        logger.error(f"Stats failed for classroom {classroom_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -195,13 +260,31 @@ async def get_session(session_id: str):
     state = session_manager.get_session(session_id)
     if not state:
         raise HTTPException(status_code=404, detail="Session not found")
-        
+
     return {
         "session_id": state["session_id"],
         "draft": state.get("questions", []),
         "messages": state.get("messages", []),
-        "used_chunk_ids": state.get("used_chunk_ids", [])
+        "used_doc_ids": state.get("used_doc_ids", []),
+        "used_chunk_ids": state.get("used_chunk_ids", []),
     }
+
+
+@app.post("/sessions/{session_id}/restore")
+async def restore_session(session_id: str, req: RestoreSessionRequest):
+    """Restore an in-memory session snapshot from MongoDB after a service restart."""
+    try:
+        state = await asyncio.to_thread(session_manager.restore_session, session_id, req)
+        return {
+            "status": "success",
+            "session_id": state["session_id"],
+            "draft": state.get("questions", []),
+            "used_doc_ids": state.get("used_doc_ids", []),
+            "used_chunk_ids": state.get("used_chunk_ids", []),
+        }
+    except Exception as e:
+        logger.error(f"Session restore failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 if __name__ == "__main__":
